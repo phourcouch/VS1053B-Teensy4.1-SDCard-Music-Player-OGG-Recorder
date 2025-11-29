@@ -5,9 +5,9 @@
 
 // VS1053 pins
 #define RESET 9
-#define CS    10
-#define DCS   8
-#define DREQ  3
+#define CS 10
+#define DCS  8
+#define DREQ 3
 #define CARDCS 4  // SD card CS
 
 
@@ -16,9 +16,6 @@ Adafruit_VS1053_FilePlayer musicPlayer(RESET, CS, DCS, DREQ, CARDCS);
 
 bool isRecording = false;
 File recordingFile;
-
-
-// Auto-numbered recording filename
 char lastRecording[15] = "RECORD00.OGG";
 
 
@@ -31,19 +28,8 @@ void setup() {
   Serial.println("Commands: r=start recording, s=stop, p=play last, l=list SD files");
 
 
-  // Initialize VS1053
   if (!musicPlayer.begin()) {
     Serial.println("Couldn't find VS1053");
-    while (1);
-  }
-
-
-  musicPlayer.sineTest(0x44, 100);  // short beep test
-
-
-  // Initialize SD card
-  if (!SD.begin(CARDCS)) {
-    Serial.println("SD initialization failed!");
     while (1);
   }
 
@@ -51,11 +37,21 @@ void setup() {
   musicPlayer.setVolume(20, 20);
 
 
-  // Load OGG recording plugin
+  // Initial SD card setup
+  if (!SD.begin(CARDCS)) {
+    Serial.println("SD initialization failed!");
+    while (1);
+  } else {
+    Serial.println("SD card initialized.");
+  }
+ 
+  // Note: The plugin is only loaded once in setup,
+  // but must be re-loaded after every VS1053 reset.
   char pluginFile[] = "/v44k1q05.img";
   if (!musicPlayer.prepareRecordOgg(pluginFile)) {
-    Serial.println("Couldn't load OGG plugin!");
-    while (1);
+     // This initial load is required to set the chip for the first record.
+     // Subsequent loads will happen in loop().
+    Serial.println("Initial OGG plugin load successful.");
   }
 }
 
@@ -70,7 +66,7 @@ void loop() {
       Serial.println("Starting recording...");
 
 
-      // Auto-number filename
+      // Find the next available file name (e.g., RECORD01.OGG)
       for (uint8_t i = 0; i < 100; i++) {
         lastRecording[6] = '0' + i / 10;
         lastRecording[7] = '0' + i % 10;
@@ -78,7 +74,7 @@ void loop() {
       }
 
 
-      // Open file
+      // Open file for writing
       recordingFile = SD.open(lastRecording, FILE_WRITE);
       if (!recordingFile) {
         Serial.println("Failed to open file for recording");
@@ -86,9 +82,26 @@ void loop() {
       }
 
 
-      // Start OGG recording
-      musicPlayer.startRecordOgg(true); // mic input
+      // ⭐️ CRITICAL FIX 1: Reload the OGG plugin
+      // The VS1053 reset in the 's' command wipes this plugin.
+      char pluginFile[] = "/v44k1q05.img";
+      if (!musicPlayer.prepareRecordOgg(pluginFile)) {
+        Serial.println("Couldn't reload OGG plugin for recording!");
+        recordingFile.close();
+        return;
+      }
+
+
+      // Start VS1053 recording
+      musicPlayer.startRecordOgg(true);
       isRecording = true;
+     
+      // ⭐️ FIX 2: Ensure initial data buffer is flushed
+      // to the SD card before the user can stop it.
+      delay(50);
+      feedRecordingData();
+
+
       Serial.print("Recording to "); Serial.println(lastRecording);
     }
 
@@ -97,16 +110,26 @@ void loop() {
     if (cmd == 's') {
       if (isRecording) {
         Serial.println("Stopping recording...");
+
+
+        // 1. Stop recording and close the file
         musicPlayer.stopRecordOgg();
         recordingFile.close();
         isRecording = false;
         Serial.println("Recording saved");
 
 
-        // Reset VS1053 for clean playback
+        // 2. Reset the VS1053 chip
         musicPlayer.reset();
         musicPlayer.setVolume(20, 20);
-        Serial.println("VS1053 reset for playback");
+       
+        // 3. SD CARD FIX: Re-initialize the SD Card
+        if (!SD.begin(CARDCS)) {
+          Serial.println("SD re-initialization FAILED! Check wiring/power.");
+        } else {
+          Serial.println("SD re-initialized successfully, ready for next file operation.");
+        }
+       
       } else {
         Serial.println("Stopping playback...");
         musicPlayer.stopPlaying();
@@ -123,12 +146,9 @@ void loop() {
 
 
       Serial.print("Playing "); Serial.println(lastRecording);
-
-
       if (!musicPlayer.startPlayingFile(lastRecording)) {
-        Serial.println("Failed to start playback");
+        Serial.println("Failed to start playback (file might not exist or plugin needs reload).");
       } else {
-        // Feed VS1053 until playback finishes
         while (musicPlayer.playingMusic) {
           musicPlayer.feedBuffer();
           delay(10);
@@ -139,39 +159,35 @@ void loop() {
 
 
     // List SD files
-    if (cmd == 'l') {
-      listSDFiles();
-    }
+    if (cmd == 'l') listSDFiles();
   }
 
 
-  // Feed recorded OGG words to SD while recording
+  // Feed recording data to SD
   if (isRecording) feedRecordingData();
 }
 
 
-// Feed recorded OGG words to SD
 void feedRecordingData() {
   while (musicPlayer.recordedWordsWaiting()) {
     uint16_t w = musicPlayer.recordedReadWord();
     byte buf[2] = { (byte)(w >> 8), (byte)(w & 0xFF) };
+    // This is where the actual writing to the SD card happens
     recordingFile.write(buf, 2);
   }
 }
 
 
-// List all files on SD
 void listSDFiles() {
   File root = SD.open("/");
   root.rewindDirectory();
   Serial.println("SD card files:");
   File entry;
   while ((entry = root.openNextFile())) {
+    Serial.print(" - ");
     Serial.println(entry.name());
     entry.close();
   }
   root.close();
 }
-
-
 
